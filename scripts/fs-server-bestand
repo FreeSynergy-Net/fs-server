@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# fs-server-bestand: erster Schritt jedes Server-Workflows (ADR 0079, Entscheidung 6).
+# NUR LESEND. Veraendert nichts am System, braucht kein root, gibt keine Geheimnisse aus.
+# Ergebnis: EINE Datei bestand-<host>-<datum>.json plus Pruefsumme (.sha256).
+set -euo pipefail
+umask 077
+PATH="${PATH:-/usr/bin:/bin}:/usr/local/sbin:/usr/sbin:/sbin"
+[[ -n ${FS_BESTAND_PATH:-} ]] && PATH=$FS_BESTAND_PATH   # Testhaken: festen Suchpfad erzwingen
+export PATH
+
+DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PARTS="$DIR/bestand.d"
+
+usage() {
+  cat <<'USAGE'
+fs-server-bestand [--out VERZEICHNIS] [--net-check] [--jsonl] [--help]
+  --out DIR     Zielverzeichnis der Berichtsdatei (Standard: aktuelles Verzeichnis)
+  --net-check   zusaetzlich Erreichbarkeit nach aussen und FQDN-Aufloesung pruefen
+  --jsonl       zusaetzlich Protokoll im JSONL-Format von fs-server-run schreiben
+Nur lesend. Ohne root laeuft es, meldet aber, was nicht lesbar war ("needs_root").
+USAGE
+}
+
+OUT_DIR="$PWD"
+WANT_JSONL=0
+WANT_NET=0
+while (($#)); do
+  case $1 in
+    --out) [[ $# -ge 2 ]] || { echo "--out braucht ein Verzeichnis" >&2; exit 2; }; OUT_DIR=$2; shift 2 ;;
+    --net-check) WANT_NET=1; shift ;;
+    --jsonl) WANT_JSONL=1; shift ;;
+    -h | --help) usage; exit 0 ;;
+    *) echo "unbekannte Option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+for t in sed awk tr date mktemp env cat head grep; do
+  command -v "$t" >/dev/null 2>&1 || { echo "fs-server-bestand: Grundwerkzeug fehlt: $t" >&2; exit 2; }
+done
+[[ -d $OUT_DIR && -w $OUT_DIR ]] || { echo "fs-server-bestand: Zielverzeichnis nicht beschreibbar: $OUT_DIR" >&2; exit 2; }
+OUT_DIR=$(cd "$OUT_DIR" && pwd)
+
+# shellcheck source=bestand.d/00-lib.sh
+source "$PARTS/00-lib.sh"
+# shellcheck source=bestand.d/10-system.sh
+source "$PARTS/10-system.sh"
+# shellcheck source=bestand.d/20-network.sh
+source "$PARTS/20-network.sh"
+# shellcheck source=bestand.d/30-services.sh
+source "$PARTS/30-services.sh"
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/fs-bestand.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+: >"$TMP/sections"; : >"$TMP/summary"; : >"$TMP/status"
+NET_CHECK=$WANT_NET
+collect_secret_values
+
+if have hostname; then HOST_NAME=$(hostname 2>/dev/null || true); fi
+[[ -n $HOST_NAME ]] || HOST_NAME=$(cat /proc/sys/kernel/hostname 2>/dev/null || echo unbekannt)
+SAFE_HOST=$(printf '%s' "$HOST_NAME" | tr -c 'A-Za-z0-9.-' '_')
+RUN_ID=$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || true)
+[[ -n $RUN_ID ]] || RUN_ID=$(printf '%08x' "$RANDOM$RANDOM")
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+BASE="bestand-$SAFE_HOST-$STAMP"
+START=$(stamp)
+
+if ((WANT_JSONL)); then
+  JSONL="$OUT_DIR/$BASE.jsonl"
+  printf '{"type":"run","run_id":"%s","host":%s,"user":null,"port":null,"identity_ref":"lokal","start":"%s","vars":{},"secrets":[],"resumed_from":null,"continue":true,"tool":"fs-server-bestand"}\n' \
+    "$RUN_ID" "$(jstr "$HOST_NAME")" "$START" >"$JSONL"
+fi
+
+SCRIPT_SHA="n/a"
+if have sha256sum; then SCRIPT_SHA=$(cat "$0" "$PARTS"/*.sh | sha256sum | awk '{print $1}'); fi
+
+sec_os; sec_boot; sec_disks; sec_raid; sec_fs; sec_memory
+sec_network; sec_ports; sec_firewall; sec_domain
+sec_systemd; sec_packages; sec_users; sec_time; sec_virt; sec_methods
+
+if ((WANT_JSONL)); then
+  printf '{"type":"end","run_id":"%s","end":"%s","failed_steps":%s,"status":"ok"}\n' "$RUN_ID" "$(stamp)" 0 >>"$JSONL"
+fi
+
+nr=$(printf '"%s",' "${NEEDS_ROOT[@]:-}" | sed 's/,$//; s/^"",\?$//')
+status_obj=$(awk -F= '{printf "%s\"%s\":\"%s\"", (NR>1?",":""), $1, $2}' "$TMP/status")
+REPORT="$OUT_DIR/$BASE.json"
+{
+  printf '{"schema":"fs-server-bestand/%s","script_sha256":"%s","host":%s,"created":"%s","run_id":"%s",' \
+    "$FS_BESTAND_VERSION" "$SCRIPT_SHA" "$(jstr "$HOST_NAME")" "$START" "$RUN_ID"
+  printf '"options":{"net_check":%s,"jsonl":%s},"uid":%s,"needs_root":[%s],"section_status":{%s},' \
+    "$([[ $WANT_NET == 1 ]] && echo true || echo false)" "$([[ $WANT_JSONL == 1 ]] && echo true || echo false)" \
+    "$(id -u)" "$nr" "$status_obj"
+  printf '"summary":{%s},"sections":[%s]}\n' "$(cat "$TMP/summary")" "$(cat "$TMP/sections")"
+} >"$REPORT"
+chmod 600 "$REPORT"
+
+echo "Bericht:    $REPORT"
+if have sha256sum; then
+  (cd "$OUT_DIR" && sha256sum "$BASE.json" >"$BASE.json.sha256")
+  echo "Pruefsumme: $REPORT.sha256 ($(awk '{print $1}' "$REPORT.sha256"))"
+else
+  echo "Pruefsumme: sha256sum fehlt, keine Pruefsumme-Datei erzeugt"
+fi
+[[ -n $JSONL ]] && echo "Protokoll:  $JSONL"
+echo "Abschnitte: $(tr '\n' ' ' <"$TMP/status")"
+((${#NEEDS_ROOT[@]})) && echo "Ohne root nicht vollstaendig lesbar: ${NEEDS_ROOT[*]}"
+echo "Bitte nur die Berichtsdatei (und die .sha256) zurueckgeben. Es steht kein Geheimnis darin."
+exit 0
