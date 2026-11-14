@@ -1,0 +1,240 @@
+#!/usr/bin/env -S python3 -I
+"""fs-server-run: run commands on a server over system ssh and log every step (append-only JSON Lines).
+
+Bridge until the fs-workflows engine exists (ADR 0079, decision 3). Secrets never appear in arguments, commands
+or the log: --secret NAME reads the value from the local environment variable FS_SECRET_NAME, hands it to the
+remote shell over stdin (never as an argument) and redacts it from the captured output.
+Exit codes: 0 ok, 1 a step failed, 2 usage error, 3 a human gate was not approved.
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import secrets as rnd
+import shlex
+import subprocess
+import sys
+import time
+
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+VARREF = re.compile(r"\$(\$\{)|\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+KEYLIKE = re.compile(r"PRIVATE KEY|BEGIN [A-Z ]*KEY|[\r\n]")
+
+
+class Usage(Exception):
+    pass
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def stamp(t):
+    return t.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(prog="fs-server-run", description=__doc__.split("\n\n")[0])
+    p.add_argument("--host", required=True)
+    p.add_argument("--user")
+    p.add_argument("--port", type=int)
+    p.add_argument("--identity-ref", default="agent",
+                   help="reference, never key material: `agent` (ssh-agent, default) or `file:<path of a key file>`")
+    p.add_argument("--log-dir", default="fs-server-logs")
+    p.add_argument("--dry-run", action="store_true", help="print the plan, run nothing, write no log")
+    p.add_argument("--var", action="append", default=[], metavar="NAME=VALUE")
+    p.add_argument("--secret", action="append", default=[], metavar="NAME")
+    p.add_argument("--continue", dest="cont", action="store_true", help="go on after a failed step")
+    p.add_argument("--resume", metavar="LOG", help="skip steps that succeeded in this earlier log (by number)")
+    p.add_argument("--approve", action="append", default=[], metavar="SEQ", help="approve the human-gated step SEQ")
+    p.add_argument("--file", metavar="PATH", help="command list, one per line (`-` = stdin); `@human ` prefix = gate")
+    p.add_argument("commands", nargs="*", help="commands; `@human ` prefix marks a human gate")
+    return p.parse_args(argv)
+
+
+def collect(args):
+    """Commands as (command, gate) in order: file/stdin list first, then the arguments."""
+    lines = list(args.commands)
+    if args.file:
+        src = sys.stdin if args.file == "-" else open(args.file, encoding="utf-8")
+        with src:
+            lines = [ln.rstrip("\n") for ln in src if ln.strip() and not ln.lstrip().startswith("#")] + lines
+    steps = []
+    for ln in lines:
+        gate = "none"
+        if ln.startswith("@human "):
+            ln, gate = ln[len("@human "):], "human"
+        if not ln.strip():
+            raise Usage("empty command")
+        steps.append((ln, gate))
+    if not steps:
+        raise Usage("no commands (arguments, --file or --file -)")
+    return steps
+
+
+def check_inputs(args):
+    if args.host.startswith("-") or (args.user or "").startswith("-"):
+        raise Usage("host/user must not start with `-`")
+    if KEYLIKE.search(args.identity_ref):
+        raise Usage("--identity-ref looks like key material; give a reference (`agent` or `file:<path>`)")
+    if args.identity_ref != "agent" and not args.identity_ref.startswith("file:"):
+        raise Usage(f"identity reference {args.identity_ref.split(':')[0]!r} is Unsupported here "
+                    "(vault adapter missing); use `agent` or `file:<path>`")
+    variables = {}
+    for item in args.var:
+        k, sep, v = item.partition("=")
+        if not sep or not NAME.match(k):
+            raise Usage(f"--var needs NAME=VALUE, got {k!r}")
+        variables[k] = v
+    for n in args.secret:
+        if not NAME.match(n):
+            raise Usage(f"bad secret name {n!r}")
+        if n in variables:
+            raise Usage(f"{n} is both --var and --secret")
+    return variables
+
+
+def resolve(cmd, variables, secret_names):
+    def sub(m):
+        if m.group(1):
+            return "${"
+        name = m.group(2)
+        if name in secret_names:
+            raise Usage(f"${{{name}}} is a secret: use $${{{name}}} / ${name} on the server, never substitute it")
+        if name not in variables:
+            raise Usage(f"undefined variable ${{{name}}} in: {cmd}")
+        return variables[name]
+    return VARREF.sub(sub, cmd)
+
+
+def load_resume(path):
+    done = {}
+    with open(path, encoding="utf-8") as f:
+        for ln in f:
+            rec = json.loads(ln)
+            if rec.get("type") == "step" and rec.get("status") in ("ok", "skipped"):
+                done[rec["seq"]] = rec["command"]
+    return done
+
+
+class Log:
+    """One new file per run (created exclusively), records only appended and flushed."""
+
+    def __init__(self, directory, host, run_id):
+        os.makedirs(directory, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9.-]", "_", host)
+        name = f"{now().strftime('%Y%m%dT%H%M%SZ')}-{safe}-{run_id}.jsonl"
+        self.path = os.path.join(directory, name)
+        self.fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
+
+    def write(self, rec):
+        os.write(self.fd, (json.dumps(rec, ensure_ascii=False) + "\n").encode())
+        os.fsync(self.fd)
+
+
+def ssh_argv(args):
+    argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes"]
+    if args.port:
+        argv += ["-p", str(args.port)]
+    if args.user:
+        argv += ["-l", args.user]
+    if args.identity_ref.startswith("file:"):
+        argv += ["-o", "IdentitiesOnly=yes", "-i", args.identity_ref[5:]]
+    return argv + ["--", args.host, "bash", "-s"]
+
+
+def redact(text, secret_values):
+    for name, value in secret_values.items():
+        text = text.replace(value, f"***REDACTED:{name}***")
+    return text
+
+
+def run_step(args, command, secret_values):
+    """The script goes over stdin: secrets as exports, never as ssh arguments or in the logged command."""
+    script = "".join(f"export {n}={shlex.quote(v)}\n" for n, v in secret_values.items())
+    script += f"exec bash -c {shlex.quote(command)}\n"
+    t0, m0 = now(), time.monotonic()
+    try:
+        cp = subprocess.run(ssh_argv(args), input=script, capture_output=True, text=True, errors="replace",
+                            check=False)
+        code, out, err = cp.returncode, cp.stdout, cp.stderr
+    except OSError as e:
+        code, out, err = 127, "", f"cannot start ssh: {e.strerror}"
+    return t0, round(time.monotonic() - m0, 3), code, redact(out, secret_values), redact(err, secret_values)
+
+
+def plan(args, variables, steps, done):
+    print(f"plan for {args.user + '@' if args.user else ''}{args.host}"
+          f"{':' + str(args.port) if args.port else ''}  identity-ref={args.identity_ref}")
+    for k in sorted(variables):
+        print(f"  var {k}={variables[k]}")
+    for n in args.secret:
+        print(f"  secret {n} (from env FS_SECRET_{n}, sent over stdin, redacted in the log)")
+    for seq, (cmd, gate, resolved) in enumerate(steps, 1):
+        mark = "skip(resumed)" if seq in done else "run"
+        print(f"  {seq:03d} [{mark}] [gate={gate}] {resolved}")
+    print("dry run: nothing was executed, no log written")
+
+
+def main(argv):
+    args = parse_args(argv)
+    try:
+        variables = check_inputs(args)
+        names = set(args.secret)
+        raw = collect(args)
+        steps = [(c, g, resolve(c, variables, names)) for c, g in raw]
+        values = {}
+        if not args.dry_run:
+            for n in args.secret:
+                v = os.environ.get(f"FS_SECRET_{n}", "")
+                if not v:
+                    raise Usage(f"secret {n}: environment variable FS_SECRET_{n} is not set")
+                values[n] = v
+        done = load_resume(args.resume) if args.resume else {}
+        for seq, c in done.items():
+            if seq > len(steps) or steps[seq - 1][0] != c:
+                raise Usage(f"--resume: step {seq} differs from the earlier log; the lists must match")
+    except (Usage, OSError, ValueError) as e:
+        print(f"fs-server-run: {e}", file=sys.stderr)
+        return 2
+    if args.dry_run:
+        plan(args, variables, steps, done)
+        return 0
+    approved = {a for a in args.approve}
+    for seq, (_, gate, resolved) in enumerate(steps, 1):
+        if gate == "human" and seq not in done and str(seq) not in approved:
+            print(f"fs-server-run: step {seq} has gate=human and is not approved (--approve {seq}): {resolved}",
+                  file=sys.stderr)
+            return 3
+    run_id = rnd.token_hex(4)
+    log = Log(args.log_dir, args.host, run_id)
+    log.write({"type": "run", "run_id": run_id, "host": args.host, "user": args.user, "port": args.port,
+               "identity_ref": args.identity_ref, "start": stamp(now()), "vars": variables,
+               "secrets": sorted(args.secret), "resumed_from": os.path.basename(args.resume) if args.resume else None,
+               "continue": args.cont})
+    failed = 0
+    for seq, (cmd, gate, resolved) in enumerate(steps, 1):
+        rec = {"type": "step", "run_id": run_id, "seq": seq, "host": args.host, "command": cmd, "gate": gate}
+        if seq in done:
+            log.write({**rec, "status": "skipped", "start": stamp(now()), "duration_s": 0, "exit_code": 0,
+                       "stdout": "", "stderr": ""})
+            print(f"[{seq:03d}] skipped (done in earlier log)")
+            continue
+        t0, dur, code, out, err = run_step(args, resolved, values)
+        status = "ok" if code == 0 else "failed"
+        log.write({**rec, "status": status, "start": stamp(t0), "duration_s": dur, "exit_code": code,
+                   "stdout": out, "stderr": err})
+        print(f"[{seq:03d}] {status} exit={code} {dur}s  {resolved}")
+        if code != 0:
+            failed += 1
+            if not args.cont:
+                break
+    log.write({"type": "end", "run_id": run_id, "end": stamp(now()), "failed_steps": failed,
+               "status": "failed" if failed else "ok"})
+    print(f"log: {log.path}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
