@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034,SC2013,SC2153
 # fs-server-bestand: erster Schritt jedes Server-Workflows (ADR 0079, Entscheidung 6).
 # NUR LESEND. Veraendert nichts am System, braucht kein root, gibt keine Geheimnisse aus.
 # Ergebnis: EINE Datei bestand-<host>-<datum>.json plus Pruefsumme (.sha256).
@@ -13,9 +14,10 @@ PARTS="$DIR/bestand.d"
 
 usage() {
   cat <<'USAGE'
-fs-server-bestand [--out VERZEICHNIS] [--net-check] [--jsonl] [--help]
+fs-server-bestand [--out VERZEICHNIS] [--net-check] [--with-ids] [--jsonl] [--help]
   --out DIR     Zielverzeichnis der Berichtsdatei (Standard: aktuelles Verzeichnis)
   --net-check   zusaetzlich Erreichbarkeit nach aussen und FQDN-Aufloesung pruefen
+  --with-ids    MAC-Adressen, Seriennummern und oeffentliche IPs NICHT maskieren
   --jsonl       zusaetzlich Protokoll im JSONL-Format von fs-server-run schreiben
 Nur lesend. Ohne root laeuft es, meldet aber, was nicht lesbar war ("needs_root").
 USAGE
@@ -24,10 +26,12 @@ USAGE
 OUT_DIR="$PWD"
 WANT_JSONL=0
 WANT_NET=0
+WANT_IDS=0
 while (($#)); do
   case $1 in
     --out) [[ $# -ge 2 ]] || { echo "--out braucht ein Verzeichnis" >&2; exit 2; }; OUT_DIR=$2; shift 2 ;;
     --net-check) WANT_NET=1; shift ;;
+    --with-ids) WANT_IDS=1; shift ;;
     --jsonl) WANT_JSONL=1; shift ;;
     -h | --help) usage; exit 0 ;;
     *) echo "unbekannte Option: $1" >&2; usage >&2; exit 2 ;;
@@ -53,6 +57,7 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/fs-bestand.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 : >"$TMP/sections"; : >"$TMP/summary"; : >"$TMP/status"
 NET_CHECK=$WANT_NET
+WITH_IDS=$WANT_IDS
 collect_secret_values
 
 if have hostname; then HOST_NAME=$(hostname 2>/dev/null || true); fi
@@ -71,13 +76,19 @@ if ((WANT_JSONL)); then
 fi
 
 SCRIPT_SHA="n/a"
-if have sha256sum; then SCRIPT_SHA=$(cat "$0" "$PARTS"/*.sh | sha256sum | awk '{print $1}'); fi
+if have sha256sum; then
+  if [[ -d $PARTS ]]; then SCRIPT_SHA=$(cat "$0" "$PARTS"/*.sh | sha256sum | awk '{print $1}')
+  else SCRIPT_SHA=$(sha256sum "$0" | awk '{print $1}'); fi
+fi
 
 sec_os; sec_boot; sec_disks; sec_raid; sec_fs; sec_memory
 sec_network; sec_ports; sec_firewall; sec_domain
 sec_systemd; sec_packages; sec_users; sec_time; sec_virt; sec_methods
 
 if ((WANT_JSONL)); then
+  printf '{"type":"summary","run_id":"%s","host":%s,"summary":{%s},"needs_root":[%s],"section_status":{%s}}\n' \
+    "$RUN_ID" "$(jstr "$HOST_NAME")" "$(cat "$TMP/summary")" "$(printf '"%s",' "${NEEDS_ROOT[@]:-}" | sed 's/,$//; s/^"",\?$//')" \
+    "$(awk -F= '{printf "%s\"%s\":\"%s\"", (NR>1?",":""), $1, $2}' "$TMP/status")" >>"$JSONL"
   printf '{"type":"end","run_id":"%s","end":"%s","failed_steps":%s,"status":"ok"}\n' "$RUN_ID" "$(stamp)" 0 >>"$JSONL"
 fi
 
@@ -87,9 +98,9 @@ REPORT="$OUT_DIR/$BASE.json"
 {
   printf '{"schema":"fs-server-bestand/%s","script_sha256":"%s","host":%s,"created":"%s","run_id":"%s",' \
     "$FS_BESTAND_VERSION" "$SCRIPT_SHA" "$(jstr "$HOST_NAME")" "$START" "$RUN_ID"
-  printf '"options":{"net_check":%s,"jsonl":%s},"uid":%s,"needs_root":[%s],"section_status":{%s},' \
+  printf '"options":{"net_check":%s,"jsonl":%s,"with_ids":%s},"uid":%s,"needs_root":[%s],"section_status":{%s},' \
     "$([[ $WANT_NET == 1 ]] && echo true || echo false)" "$([[ $WANT_JSONL == 1 ]] && echo true || echo false)" \
-    "$(id -u)" "$nr" "$status_obj"
+    "$([[ $WANT_IDS == 1 ]] && echo true || echo false)" "$(id -u)" "$nr" "$status_obj"
   printf '"summary":{%s},"sections":[%s]}\n' "$(cat "$TMP/summary")" "$(cat "$TMP/sections")"
 } >"$REPORT"
 chmod 600 "$REPORT"

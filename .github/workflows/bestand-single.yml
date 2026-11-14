@@ -1,0 +1,28 @@
+# ENTWURF: baut die Einzeldatei fs-server-bestand und signiert sie (.asc) mit dem Projektschluessel.
+# Der Schluessel liegt nur als CI-Secret vor; dieses Repo und seine Agenten beruehren ihn nie.
+name: bestand-single
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get install -y shellcheck
+      - run: shellcheck -x scripts/fs-server-bestand scripts/bestand.d/*.sh scripts/build-single.sh scripts/test_bestand.sh
+      - run: scripts/test_bestand.sh
+      - run: scripts/build-single.sh dist/fs-server-bestand
+      - uses: FreeSynergy/fs-release/actions/checksums@main
+      - uses: FreeSynergy/fs-release/actions/sign-files@main
+        with:
+          mode: detached
+          private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fs-server-bestand
+          path: dist/*

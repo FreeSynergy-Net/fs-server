@@ -9,8 +9,10 @@ LOCAL_IPS=""
 sec_network() {
   begin_section network "Netz"
   rc ip "ip -br a"
-  LOCAL_IPS=$(awk '{for(i=3;i<=NF;i++){sub(/\/.*/,"",$i); print $i}}' <<<"$LAST_OUT" | tr '\n' ' ')
-  s_raw addresses "[$(for a in $LOCAL_IPS; do printf '"%s",' "$a"; done | sed 's/,$//')]"
+  # LOCAL_IPS nur intern (unmaskiert) fuer den Vergleich; in den Bericht gehen nur maskierte Werte.
+  LOCAL_IPS=$(awk '{for(i=3;i<=NF;i++){sub(/\/.*/,"",$i); print $i}}' <<<"$LAST_RAW" | tr '\n' ' ')
+  s_raw addresses "[$(awk '{for(i=3;i<=NF;i++){sub(/\/.*/,"",$i); printf "\"%s\",", $i}}' <<<"$LAST_OUT" | sed 's/,$//')]"
+  rc ip "ip -br link"
   rc ip "ip r"
   rc ip "ip -6 r"
   rc resolvectl "resolvectl status"
@@ -64,7 +66,7 @@ sec_domain() {
     rc getent "getent ahosts '$f' || echo keine-aufloesung"
     self=false
     local ip
-    for ip in $(awk '{print $1}' <<<"$LAST_OUT" | sort -u); do
+    for ip in $(awk '{print $1}' <<<"$LAST_RAW" | sort -u); do
       [[ " $LOCAL_IPS " == *" $ip "* ]] && self=true
     done
     s_raw fqdn_resolves_to_self "$self"

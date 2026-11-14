@@ -3,13 +3,13 @@
 Erster Schritt jedes Server-Workflows (ADR 0079, Entscheidung 6). **Nur lesend:** Das Skript verändert nichts am System, startet keine Dienste und keine Selbsttests, schreibt nur die Berichtsdatei. Es braucht kein root; ohne root meldet es, was nicht lesbar war.
 
 ## Starten (Mensch, lokal auf dem Ziel)
-1. Ordner `scripts/` (Skript `fs-server-bestand` **und** Unterordner `bestand.d/`) auf den Server kopieren.
+1. Die **eine Datei** `fs-server-bestand` und ihre Signatur `fs-server-bestand.asc` aus dem Release laden (gebaut mit `scripts/build-single.sh`, signiert in der CI mit dem Projektschlüssel). Signatur prüfen: `gpg --verify fs-server-bestand.asc fs-server-bestand`. (Für die Entwicklung gibt es die Ordner-Variante `scripts/` mit `bestand.d/`.)
 2. Starten, am besten als root (vollständigster Bericht), sonst als normaler Benutzer:
 
    ```
    sudo ./fs-server-bestand --out /tmp
    ```
-3. Optionen: `--out VERZEICHNIS` (Standard: aktuelles Verzeichnis), `--net-check` (zusätzlich Erreichbarkeit nach außen und Auflösung des FQDN; ohne die Option wird kein Netzwerkverkehr erzeugt), `--jsonl` (zusätzlich Protokoll im JSON-Lines-Format von `fs-server-run`).
+3. Optionen: `--out VERZEICHNIS` (Standard: aktuelles Verzeichnis), `--net-check` (zusätzlich Erreichbarkeit nach außen und Auflösung des FQDN; ohne die Option wird kein Netzwerkverkehr erzeugt), `--with-ids` (MAC-Adressen, Seriennummern und öffentliche IPs nicht maskieren), `--jsonl` (zusätzlich Protokoll im JSON-Lines-Format von `fs-server-run`: Sätze `run`, `step`, `summary`, `end`).
 4. Zurückgeben: `bestand-<hostname>-<datum>.json` und `bestand-<hostname>-<datum>.json.sha256` (bei `--jsonl` auch die `.jsonl`). Prüfen: `sha256sum -c bestand-….json.sha256`.
 
 ## Inhalt
@@ -37,7 +37,8 @@ Status je Abschnitt: `ok`, `unavailable` (Werkzeug/Datei fehlt – **kein** Fehl
 - Befehle laufen mit **leerer Umgebung** (`env -i`); Umgebungsvariablen werden nie ausgegeben.
 - Nicht gelesen: private Schlüssel, Passwortdateien, `auth.conf`, WLAN-Zugangsdaten. SSH: nur Dateinamen und Rechte, vom sshd nur die zwei genannten Schlüsselwörter.
 - Sicherheitsnetz: Werte wie `password=`, `token=`, `psk=`, `credentials=`, Zugangsdaten in URLs, PEM-Schlüsselblöcke und Werte von Umgebungsvariablen mit Namen wie `*PASS*`, `*TOKEN*`, `*KEY*` werden in der Ausgabe durch `***` ersetzt.
-- **Nicht ausgeschlossen:** Der Bericht enthält Hostname, IP-Adressen, Benutzerzahl, Paketquellen, Platten-UUIDs und Dienstnamen. Vor dem Weitergeben ansehen; die Datei hat Modus 0600.
+- **Maskiert** (ersetzt durch `***`), außer mit `--with-ids`: MAC-Adressen, Seriennummern/WWN und öffentliche IPv4/IPv6-Adressen. Private Adressen (RFC 1918, Link-Local, ULA), Netzmasken, Platten-UUIDs und Labels bleiben.
+- Der Bericht enthält weiterhin Hostname, private Adressen, Benutzerzahl, Paketquellen und Dienstnamen. **Der Bericht bleibt beim Menschen, er entscheidet, was er weitergibt.** Die Datei hat Modus 0600.
 
 ## Grenzen
 - Gebaut für Debian/Fedora mit GNU-Werkzeugen und bash; Alpine/BusyBox ist nicht belegt.

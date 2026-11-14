@@ -12,7 +12,8 @@ HOST_NAME=""
 SEC_ID=""
 SEC_TITLE=""
 SEC_N_OK=0 SEC_N_UN=0 SEC_N_ERR=0 SEC_N_DEN=0
-LAST_OUT="" LAST_ST="" LAST_CODE=0
+LAST_OUT="" LAST_RAW="" LAST_ST="" LAST_CODE=0
+WITH_IDS=0
 NEEDS_ROOT=()
 SECRET_VALS=()
 DENIED_RE='Permission denied|Operation not permitted|must be root|not permitted|Zugriff verweigert|root privileges|requires root|Must be run as root|insufficient permissions|Access denied|Keine Berechtigung|super-user|superuser'
@@ -54,6 +55,28 @@ redact() {
   for v in "${SECRET_VALS[@]}"; do text=${text//"$v"/***}; done
   printf '%s' "$text"
 }
+# Ausgabe-Pipeline: Geheimnisse immer, Kennungen ausser mit --with-ids.
+scrub() { if ((WITH_IDS)); then cat; else mask_ids; fi; }
+
+# Kennungen maskieren (ausser --with-ids): MAC, Seriennummern/WWN, oeffentliche IPv4/IPv6.
+mask_ids() {
+  LC_ALL=C sed -E \
+    -e 's/(^|[^0-9A-Fa-f:])([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}([^0-9A-Fa-f:]|$)/\1***:MAC:***\3/g' \
+    -e 's/(^|[^0-9A-Fa-f:])([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}([^0-9A-Fa-f:]|$)/\1***:MAC:***\3/g' \
+    -e 's/((serial|wwn|LU WWN Device Id)[A-Za-z0-9 _-]*[:=][[:space:]]*|SERIAL=")[^"]*/\1***/Ig' \
+    -e 's/(^|[^0-9A-Fa-f:.])[23][0-9A-Fa-f]{3}(:[0-9A-Fa-f]{0,4}){2,7}/\1***IPv6***/g' |
+    LC_ALL=C awk '{
+      s=$0; out=""
+      while (match(s, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
+        pre=substr(s,1,RSTART-1); ip=substr(s,RSTART,RLENGTH); rest=substr(s,RSTART+RLENGTH)
+        n=split(ip,o,".")
+        pub=(substr(pre,length(pre),1) !~ /[0-9.]/ && substr(rest,1,1) !~ /[0-9]/ && rest !~ /^\.[0-9]/ && o[1]<=255 && o[2]<=255 && o[3]<=255 && o[4]<=255)
+        if (pub && !(o[1]==10 || o[1]==0 || o[1]==127 || o[1]>=224 || (o[1]==172 && o[2]>=16 && o[2]<=31) ||
+            (o[1]==192 && o[2]==168) || (o[1]==169 && o[2]==254) || (o[1]==100 && o[2]>=64 && o[2]<=127))) pub=1; else pub=0
+        out=out pre (pub ? "***IPv4***" : ip); s=rest
+      }
+      print out s }'
+}
 
 begin_section() {
   SEC_ID=$1 SEC_TITLE=$2
@@ -88,7 +111,7 @@ record() {
 rc() {
   local need=$1 cmd=$2 code=0 t0 t1 st err
   local -a tmo=()
-  LAST_OUT="" LAST_CODE=0
+  LAST_OUT="" LAST_RAW="" LAST_CODE=0
   if [[ $need != - ]] && ! have "$need"; then
     LAST_ST=unavailable LAST_CODE=127
     record "$cmd" unavailable 127 0 "" "Werkzeug nicht vorhanden: $need"
@@ -99,8 +122,9 @@ rc() {
   env -i PATH="$PATH" LC_ALL=C LANG=C HOME="$TMP" "${tmo[@]}" bash -c "$cmd" \
     </dev/null >"$TMP/o" 2>"$TMP/e" || code=$?
   t1=$(now_us)
-  LAST_OUT=$(LC_ALL=C tr -d '\000' <"$TMP/o" | head -c 200000 | redact)
-  err=$(LC_ALL=C tr -d '\000' <"$TMP/e" | head -c 20000 | redact)
+  LAST_RAW=$(LC_ALL=C tr -d '\000' <"$TMP/o" | head -c 200000 | redact)
+  LAST_OUT=$(printf '%s' "$LAST_RAW" | scrub)
+  err=$(LC_ALL=C tr -d '\000' <"$TMP/e" | head -c 20000 | redact | scrub)
   st=ok
   if ((code == 124)); then st=error err="Zeitueberschreitung (30 s)"
   elif ((code != 0)); then st=error
@@ -113,7 +137,7 @@ rc() {
 # rcf DATEI : Datei lesen, fehlt sie -> nicht verfuegbar.
 rcf() {
   if [[ -e $1 ]]; then rc - "cat -- '$1'"; else
-    LAST_OUT="" LAST_ST=unavailable LAST_CODE=1
+    LAST_OUT="" LAST_RAW="" LAST_ST=unavailable LAST_CODE=1
     record "cat -- '$1'" unavailable 1 0 "" "Datei nicht vorhanden"
   fi
 }

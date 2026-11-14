@@ -3,13 +3,13 @@
 First step of every server workflow (ADR 0079, decision 6). **Read-only:** it changes nothing on the system, starts no services and no self-tests, and only writes its report file. It does not need root; without root it reports what could not be read.
 
 ## Running it (a human, locally on the target)
-1. Copy the `scripts/` folder (the script `fs-server-bestand` **and** the `bestand.d/` subfolder) to the server.
+1. Download the **single file** `fs-server-bestand` and its signature `fs-server-bestand.asc` from the release (built with `scripts/build-single.sh`, signed in CI with the project key). Verify: `gpg --verify fs-server-bestand.asc fs-server-bestand`. (For development there is the folder variant `scripts/` with `bestand.d/`.)
 2. Run it, preferably as root (most complete report), otherwise as a normal user:
 
    ```
    sudo ./fs-server-bestand --out /tmp
    ```
-3. Options: `--out DIR` (default: current directory), `--net-check` (also test outbound reachability and FQDN resolution; without it no network traffic is generated), `--jsonl` (also write a log in the JSON Lines format of `fs-server-run`).
+3. Options: `--out DIR` (default: current directory), `--net-check` (also test outbound reachability and FQDN resolution; without it no network traffic is generated), `--with-ids` (do not mask MAC addresses, serial numbers and public IPs), `--jsonl` (also write a log in the JSON Lines format of `fs-server-run`: records `run`, `step`, `summary`, `end`).
 4. Hand back: `bestand-<hostname>-<date>.json` and `bestand-<hostname>-<date>.json.sha256` (plus the `.jsonl` with `--jsonl`). Verify with `sha256sum -c bestand-….json.sha256`.
 
 ## Contents
@@ -25,7 +25,8 @@ Status per section: `ok`, `unavailable` (tool or file missing – **not** an err
 - Commands run with an **empty environment** (`env -i`); environment variables are never printed.
 - Not read: private keys, password files, `auth.conf`, Wi-Fi credentials. SSH: file names and permissions only; from sshd only the two named keywords.
 - Safety net: values such as `password=`, `token=`, `psk=`, `credentials=`, credentials in URLs, PEM key blocks and the values of environment variables named like `*PASS*`, `*TOKEN*`, `*KEY*` are replaced by `***`.
-- **Not excluded:** the report contains hostname, IP addresses, user count, package sources, disk UUIDs and service names. Look through it before handing it on; the file has mode 0600.
+- **Masked** (replaced by `***`) unless `--with-ids`: MAC addresses, serial numbers/WWN and public IPv4/IPv6 addresses. Private addresses (RFC 1918, link-local, ULA), netmasks, disk UUIDs and labels stay.
+- The report still contains hostname, private addresses, user count, package sources and service names. **The report stays with the human; they decide what to pass on.** The file has mode 0600.
 
 ## Limits
 - Built for Debian/Fedora with GNU tools and bash; Alpine/BusyBox is not verified.
