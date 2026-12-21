@@ -15,3 +15,4 @@ Open items for this repo. Done = tick the line in the same commit that does the 
 - [ ] 21.12. Node1 install and hardening through workflows · Node1 is set up only through workflows; connect the repository, install servers and test joining
 - [ ] 21.12. Server program: local operator command · Local command calls LocalOperator::operator_set_local (only root on the server; on single-user installs the setup makes the one person the operator; workflow server-einrichtung)
 - [ ] 21.12. Server tool (Python) inventory and later place in the tool set · proposed repo: fs-server (exists, not in the repo list)
+- [ ] 21.12. Third server with the wiki · A third server (Proxmox) holds the wiki and other things; the domains point to different servers.
